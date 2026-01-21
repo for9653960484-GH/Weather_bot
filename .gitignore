@@ -4,4 +4,4 @@ __pycache__/
 .env
 weather_cache.json
 weather_history.json
-prompt.py
+prompts.txt

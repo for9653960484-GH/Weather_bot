@@ -11,16 +11,6 @@ API_KEY = os.getenv("API_KEY")
 CACHE_FILE = "weather_cache.json"
 CACHE_MAX_AGE_SECONDS = 3 * 60 * 60
 
-def get_current_weather(city: str=None, latitude: float=None, longitude: float=None) -> dict:
-
-    if city:
-        print(f"Получаем погоду для города: {city}")
-        return get_weather_by_city(city)
-
-    if latitude and longitude:
-        print(f"Получаем погоду для координат: {latitude}, {longitude}")
-        return get_weather_by_coordinates(latitude, longitude)
-
 def get_weather_by_city(city: str) -> dict:
     if not API_KEY:
         print("API_KEY не задан. Проверьте файл .env.")
@@ -40,12 +30,12 @@ def get_weather_by_city(city: str) -> dict:
         if selected is None:
             print("Выбор отменен.")
             return None
-        return get_weather_by_coordinates(selected["lat"], selected["lon"])
+        return get_current_weather(selected["lat"], selected["lon"])
     location = locations[0]
-    return get_weather_by_coordinates(location["lat"], location["lon"])
+    return get_current_weather(location["lat"], location["lon"])
 
 
-def get_weather_by_coordinates(latitude: float, longitude: float) -> dict:
+def get_current_weather(latitude: float, longitude: float) -> dict:
     if not API_KEY:
         print("API_KEY не задан. Проверьте файл .env.")
         return None
@@ -74,27 +64,169 @@ def get_weather_by_coordinates(latitude: float, longitude: float) -> dict:
         return None
 
 
-def format_weather(data: dict) -> str:
+def get_forecast_5d(latitude: float, longitude: float) -> dict | None:
+    if not API_KEY:
+        print("API_KEY не задан. Проверьте файл .env.")
+        return None
+    url = (
+        "https://api.openweathermap.org/data/2.5/forecast"
+        f"?lat={latitude}&lon={longitude}&appid={API_KEY}&units=metric&lang=ru"
+    )
+    response = request_with_retry(url)
+    if response is None:
+        print("Сетевая ошибка. Прогноз недоступен.")
+        return None
+    if response.status_code == 200:
+        try:
+            return response.json()
+        except ValueError:
+            print("Ошибка обработки ответа прогноза.")
+            return None
+    message = "неизвестная ошибка"
+    try:
+        message = response.json().get("message", message)
+    except ValueError:
+        pass
+    print(f"Ошибка: {response.status_code} ({localize_api_message(message, response.status_code)})")
+    return None
+
+
+def get_air_pollution(latitude: float, longitude: float) -> dict | None:
+    if not API_KEY:
+        print("API_KEY не задан. Проверьте файл .env.")
+        return None
+    url = (
+        "http://api.openweathermap.org/data/2.5/air_pollution"
+        f"?lat={latitude}&lon={longitude}&appid={API_KEY}"
+    )
+    response = request_with_retry(url)
+    if response is None:
+        print("Сетевая ошибка. Данные качества воздуха недоступны.")
+        return None
+    if response.status_code == 200:
+        try:
+            return response.json()
+        except ValueError:
+            print("Ошибка обработки ответа качества воздуха.")
+            return None
+    message = "неизвестная ошибка"
+    try:
+        message = response.json().get("message", message)
+    except ValueError:
+        pass
+    print(f"Ошибка: {response.status_code} ({localize_api_message(message, response.status_code)})")
+    return None
+
+
+def format_air_pollution(data: dict | None) -> str | None:
+    if not data:
+        return None
+    items = data.get("list") or []
+    if not items:
+        return None
+    main = items[0].get("main", {})
+    aqi = main.get("aqi")
+    components = items[0].get("components", {})
+    aqi_labels = {
+        1: "Хорошо",
+        2: "Приемлемо",
+        3: "Умеренно",
+        4: "Плохо",
+        5: "Очень плохо",
+    }
+    aqi_label = aqi_labels.get(aqi, "н/д")
+    headers = [
+        "Качественный уровень",
+        "Индекс",
+        "SO2",
+        "NO2",
+        "PM10",
+        "PM2.5",
+        "O3",
+        "CO",
+    ]
+    good_limits = {
+        "so2": 20,
+        "no2": 40,
+        "pm10": 20,
+        "pm2_5": 10,
+        "o3": 60,
+        "co": 4400,
+    }
+
+    def format_value(value: float | int | str | None, limit: float | None) -> str:
+        if value is None:
+            return "н/д"
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return "н/д"
+        marker = " ↑" if limit is not None and numeric > limit else ""
+        return f"{numeric}{marker}"
+
+    current_row = [
+        "Текущее",
+        f"{aqi}" if aqi is not None else "н/д",
+        format_value(components.get("so2"), good_limits["so2"]),
+        format_value(components.get("no2"), good_limits["no2"]),
+        format_value(components.get("pm10"), good_limits["pm10"]),
+        format_value(components.get("pm2_5"), good_limits["pm2_5"]),
+        format_value(components.get("o3"), good_limits["o3"]),
+        format_value(components.get("co"), good_limits["co"]),
+    ]
+    scale_rows = [
+        ("Хорошо", "1", "[0;20]", "[0;40]", "[0;20]", "[0;10]", "[0;60]", "[0;4400]"),
+        ("Приемлемо", "2", "[20;80]", "[40;70]", "[20;50]", "[10;25]", "[60;100]", "[4400;9400]"),
+        ("Умеренно", "3", "[80;250]", "[70;150]", "[50;100]", "[25;50]", "[100;140]", "[9400;12400]"),
+        ("Плохо", "4", "[250;350]", "[150;200]", "[100;200]", "[50;75]", "[140;180]", "[12400;15400]"),
+        ("Очень плохо", "5", ">=350", ">=200", ">=200", ">=75", ">=180", ">=15400"),
+    ]
+
+    def render_table(table_headers: list[str], rows: list[list[str]]) -> str:
+        widths = [len(h) for h in table_headers]
+        for row in rows:
+            for idx, value in enumerate(row):
+                widths[idx] = max(widths[idx], len(str(value)))
+        header_line = " | ".join(
+            str(value).ljust(widths[idx]) for idx, value in enumerate(table_headers)
+        )
+        separator = "-+-".join("-" * width for width in widths)
+        row_lines = [
+            " | ".join(str(value).ljust(widths[idx]) for idx, value in enumerate(row))
+            for row in rows
+        ]
+        return "\n".join([header_line, separator] + row_lines)
+
+    table = render_table(headers, [current_row] + [list(row) for row in scale_rows])
+    return (
+        f"Качество воздуха (AQI): {aqi} ({aqi_label})\n"
+        f"{table}\n"
+        "Примечание: ↑ выше нормы (уровень «Хорошо»)."
+    )
+
+
+def format_weather(data: dict, air_data: dict | None = None) -> str:
     name = data.get("name", "Неизвестно")
     sys_info = data.get("sys", {})
     country = sys_info.get("country", "")
     weather = data.get("weather", [{}])
     description = weather[0].get("description", "нет данных")
     main = data.get("main", {})
-    temp = main.get("temp", "нет данных")
-    feels_like = main.get("feels_like", "нет данных")
+    temp = format_temperature(main.get("temp"))
+    feels_like = format_temperature(main.get("feels_like"))
     humidity = main.get("humidity", "нет данных")
     wind = data.get("wind", {})
     wind_speed = wind.get("speed", "нет данных")
-    precipitation = format_precipitation(data)
+    air_text = format_air_pollution(air_data)
     return (
         f"Город: {name} {f'({country})' if country else ''}\n"
         f"Погода: {description}\n"
         f"Температура: {temp} °C\n"
         f"Ощущается как: {feels_like} °C\n"
         f"Влажность: {humidity}%\n"
-        f"Осадки: {precipitation}\n"
+        f"Осадки: {format_precipitation(data)}\n"
         f"Ветер: {wind_speed} м/с"
+        + (f"\n{air_text}" if air_text else "")
     )
 
 
@@ -103,11 +235,15 @@ def format_weather_short(data: dict) -> str:
     sys_info = data.get("sys", {})
     country = sys_info.get("country", "")
     weather = data.get("weather", [{}])
+    description = weather[0].get("description", "нет данных")
     main = data.get("main", {})
-    temp = main.get("temp", "нет данных")
-    precipitation = format_precipitation(data)
+    temp = format_temperature(main.get("temp"))
     city_label = f"{name} {f'({country})' if country else ''}".strip()
-    return f"{city_label} | {temp} °C | {precipitation}"
+    parts = [city_label, f"{temp} °C", description]
+    precipitation = format_precipitation_short(data)
+    if precipitation:
+        parts.append(precipitation)
+    return " | ".join(parts)
 
 
 def format_precipitation(data: dict) -> str:
@@ -121,6 +257,102 @@ def format_precipitation(data: dict) -> str:
     if snow_amount:
         return f"снег {snow_amount} мм"
     return "без осадков"
+
+
+def format_temperature(value: float | int | str | None) -> str:
+    if value is None:
+        return "нет данных"
+    try:
+        return f"{round(float(value))}"
+    except (TypeError, ValueError):
+        return "нет данных"
+
+
+def format_precipitation_short(data: dict) -> str | None:
+    rain = data.get("rain", {})
+    snow = data.get("snow", {})
+    rain_amount = rain.get("1h") or rain.get("3h")
+    snow_amount = snow.get("1h") or snow.get("3h")
+    if rain_amount:
+        return f"дождь {rain_amount} мм"
+    if snow_amount:
+        return f"снег {snow_amount} мм"
+    return None
+
+
+def summarize_forecast(data: dict) -> list[dict]:
+    items = data.get("list", [])
+    daily: dict = {}
+    for item in items:
+        dt_value = item.get("dt")
+        if not dt_value:
+            continue
+        day = datetime.fromtimestamp(dt_value, tz=timezone.utc).date()
+        entry = daily.setdefault(
+            day,
+            {"temps_min": [], "temps_max": [], "descriptions": [], "precip": 0.0},
+        )
+        main = item.get("main", {})
+        if "temp_min" in main:
+            entry["temps_min"].append(main["temp_min"])
+        if "temp_max" in main:
+            entry["temps_max"].append(main["temp_max"])
+        weather = item.get("weather", [{}])
+        description = weather[0].get("description")
+        if description:
+            entry["descriptions"].append(description)
+        rain = item.get("rain", {})
+        snow = item.get("snow", {})
+        entry["precip"] += float(rain.get("3h") or 0) + float(snow.get("3h") or 0)
+    result = []
+    for day in sorted(daily.keys()):
+        entry = daily[day]
+        temp_min = min(entry["temps_min"]) if entry["temps_min"] else None
+        temp_max = max(entry["temps_max"]) if entry["temps_max"] else None
+        description = most_common(entry["descriptions"]) or "нет данных"
+        result.append(
+            {
+                "date": day,
+                "temp_min": temp_min,
+                "temp_max": temp_max,
+                "description": description,
+                "precip": entry["precip"],
+            }
+        )
+    return result
+
+
+def most_common(values: list[str]) -> str | None:
+    if not values:
+        return None
+    counts: dict[str, int] = {}
+    for value in values:
+        counts[value] = counts.get(value, 0) + 1
+    return max(counts, key=counts.get)
+
+
+def format_forecast(data: dict) -> str:
+    city_info = data.get("city", {})
+    name = city_info.get("name", "Неизвестно")
+    country = city_info.get("country", "")
+    header = f"Прогноз на 5 дней: {name} {f'({country})' if country else ''}".strip()
+    daily = summarize_forecast(data)[:5]
+    lines = [header]
+    for entry in daily:
+        date_str = entry["date"].strftime("%d.%m")
+        temp_min = (
+            f"{round(entry['temp_min'])}" if entry["temp_min"] is not None else "нет"
+        )
+        temp_max = (
+            f"{round(entry['temp_max'])}" if entry["temp_max"] is not None else "нет"
+        )
+        precip = (
+            f"{entry['precip']:.1f} мм" if entry["precip"] > 0 else "без осадков"
+        )
+        lines.append(
+            f"{date_str}: {temp_min}…{temp_max} °C, {entry['description']}"
+        )
+    return "\n".join(lines)
 
 
 
@@ -388,35 +620,54 @@ def run_menu() -> None:
                 continue
 
             primary = locations[0]
-            result = get_weather_by_coordinates(primary["lat"], primary["lon"])
+            result = get_current_weather(primary["lat"], primary["lon"])
             if result:
+                air = get_air_pollution(primary["lat"], primary["lon"])
                 print("\n" + format_weather_short(result))
                 print("-" * 40)
-                print(format_weather(result))
+                print(format_weather(result, air))
+                forecast = get_forecast_5d(primary["lat"], primary["lon"])
+                if forecast:
+                    print("-" * 40)
+                    print(format_forecast(forecast))
 
             if len(locations) > 1:
                 answer = input("Показать другие варианты? (y/n): ").strip().lower()
                 if answer in {"y", "yes", "д", "да"}:
                     selected = prompt_select_location(locations[1:])
                     if selected:
-                        alt_result = get_weather_by_coordinates(
+                        alt_result = get_current_weather(
                             selected["lat"], selected["lon"]
                         )
                         if alt_result:
+                            alt_air = get_air_pollution(
+                                selected["lat"], selected["lon"]
+                            )
                             print("\n" + format_weather_short(alt_result))
                             print("-" * 40)
-                            print(format_weather(alt_result))
+                            print(format_weather(alt_result, alt_air))
+                            alt_forecast = get_forecast_5d(
+                                selected["lat"], selected["lon"]
+                            )
+                            if alt_forecast:
+                                print("-" * 40)
+                                print(format_forecast(alt_forecast))
         elif choice == "2":
             latitude = read_float("Введите широту: ")
             longitude = read_float("Введите долготу: ")
             if latitude is None or longitude is None:
                 print("Координаты не заданы.")
                 continue
-            result = get_current_weather(latitude=latitude, longitude=longitude)
+            result = get_current_weather(latitude, longitude)
             if result:
+                air = get_air_pollution(latitude, longitude)
                 print("\n" + format_weather_short(result))
                 print("-" * 40)
-                print(format_weather(result))
+                print(format_weather(result, air))
+                forecast = get_forecast_5d(latitude, longitude)
+                if forecast:
+                    print("-" * 40)
+                    print(format_forecast(forecast))
         elif choice == "3":
             print("Выход.")
             break
