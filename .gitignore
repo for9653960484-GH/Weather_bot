@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+weather_cache.json
+weather_history.json
+prompt.py
